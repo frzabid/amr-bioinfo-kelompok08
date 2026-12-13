@@ -1,0 +1,289 @@
+---
+title: "Transkriptomik Galur *Escherichia coli* Resisten Antibiotik dan Deteksi Gen Resistensi Antimikroba Berbasis k-mer Random Forest"
+subtitle: "Laporan Teknis Proyek Ujian Akhir Semester — Mata Kuliah Bioinformatika (Kelompok 8: Resistensi Antimikroba dan Virulensi Patogen)"
+author: "Muhammad Fariz Abid Ramadhana (23031554030) · Muhammad Fahmi Syihab (23031554218)"
+date: "Program Studi S1 Sains Data, FMIPA Universitas Negeri Surabaya — 13 Desember 2026"
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+    latex_engine: xelatex
+  html_document:
+    toc: true
+    number_sections: true
+geometry: margin=2.3cm
+fontsize: 11pt
+lang: id
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE, fig.align = "center")
+# Laporan hanya membaca hasil .rds dari 01_ dan 02_*.R agar knit cepat dan konsisten dengan aplikasi
+A  <- readRDS("data/processed/deseq2_results.rds")      # GSE223493
+Bx <- readRDS("data/processed/deseq2_gse220559.rds")    # GSE220559
+M  <- readRDS("data/processed/kmer_rf_results.rds")     # k-mer + RF
+r1 <- A$results[[1]]
+f2 <- function(x, d = 2) formatC(x, format = "f", digits = d, decimal.mark = ",", big.mark = ".")
+fp <- function(x) formatC(x, format = "e", digits = 1, decimal.mark = ",")
+g  <- function(gene, d = r1) d[match(gene, d$gene), ]
+ds <- A$deg_summary
+mm <- M$main_metrics
+```
+
+# Pendahuluan dan Keterkaitan SDGs
+
+## Latar belakang
+
+Resistensi antimikroba (*antimicrobial resistance*, AMR) terjadi ketika bakteri tidak lagi dapat dihambat oleh antibiotik yang sebelumnya efektif. Analisis beban global tahun 2019 memperkirakan sekitar 1,27 juta kematian secara langsung disebabkan oleh infeksi bakteri resisten, dan *Escherichia coli* merupakan patogen penyumbang kematian terbesar (Murray dkk., 2022). Resistensi dapat muncul melalui dua jalur besar: (i) **mutasi kromosom**, misalnya pada gen target obat (*gyrA*) atau regulator global (*marR*, *soxR*), dan (ii) **perolehan gen resistensi melalui transfer gen horizontal**, misalnya gen beta-laktamase pada plasmid.
+
+Proyek ini mempelajari kedua jalur tersebut dengan dua pendekatan Sains Data yang saling melengkapi:
+
+1. **Transkriptomik (jalur mutasi).** Mutasi resistensi tidak hanya mengubah satu protein, tetapi dapat "menata ulang" ekspresi ratusan gen. Kami membandingkan profil RNA-Seq tujuh galur mutan resisten terhadap galur leluhur yang rentan menggunakan model Binomial Negatif DESeq2.
+2. **Pembelajaran mesin pada sekuens (jalur perolehan gen).** Gen AMR yang diperoleh secara horizontal sering memiliki komposisi nukleotida yang berbeda dari genom inangnya. Kami menyandikan sekuens DNA menjadi frekuensi k-mer dan melatih Random Forest untuk mendeteksi gen AMR tanpa *alignment*.
+
+## Rumusan masalah
+
+1. Gen dan jalur biologis apa yang ekspresinya berubah secara signifikan pada galur *E. coli* resisten dibandingkan galur rentan?
+2. Apakah perubahan ekspresi bawaan (*konstitutif*) pada galur resisten serupa dengan respons sesaat (*terinduksi*) ketika galur rentan dipapar antibiotik?
+3. Seberapa baik frekuensi k-mer dan Random Forest dapat membedakan gen AMR dari gen non-AMR, dan apa keterbatasannya?
+
+## Keterkaitan dengan SDGs
+
+- **SDG 3 — Kehidupan Sehat dan Sejahtera.** Pemetaan mekanisme molekuler resistensi dan purwarupa skrining cepat gen AMR mendukung target 3.3 (penanggulangan penyakit menular), karena keputusan terapi yang tepat bergantung pada pemahaman mekanisme resistensi.
+- **SDG 12 — Konsumsi dan Produksi yang Bertanggung Jawab.** Penggunaan antibiotik yang berbasis bukti mengurangi pemakaian "coba-coba" yang mempercepat seleksi galur resisten. Proyek ini juga menerapkan praktik sains terbuka: seluruh data berasal dari repositori publik dengan nomor aksesi yang dicantumkan, kode dapat dijalankan ulang, dan hasil dibagikan melalui aplikasi web.
+
+# Sumber Dataset dan Metodologi
+
+## Sumber dataset
+
+```{r tab-data}
+knitr::kable(data.frame(
+  Data = c("GSE223493 (utama)", "GSE220559 (pendukung)", "CDS E. coli K-12 MG1655", "Gen AMR (kelas positif)", "Gen virulensi (uji tambahan)"),
+  Sumber = c("NCBI GEO, raw gene counts", "NCBI GEO, raw read counts per sampel", "NCBI RefSeq GCF_000005845.2", "CARD (bundel ABRicate 2018-07-16)", "VFDB (bundel ABRicate 2018-07-16)"),
+  Isi = c("E. coli BW25113: 7 mutan resisten x 3 replikat + 3 leluhur (24 sampel dipakai)",
+          "E. coli K-12 MG1655: 7 antibiotik larut air x 3 + kontrol air x 3 (24 sampel dipakai)",
+          "4.318 sekuens CDS; anotasi locus_tag/nama gen & kelas negatif",
+          "2.153 sekuens nukleotida gen AMR", "2.597 sekuens gen faktor virulensi"),
+  Publikasi = c("Grézal dkk. (2023)", "Bie dkk. (2023)", "Blattner dkk. (1997)", "Jia dkk. (2017)", "Chen dkk. (2016)")),
+  caption = "Sumber data publik yang digunakan.")
+```
+
+**GSE223493** (Grézal dkk., 2023) berisi galur *E. coli* BW25113 yang masing-masing membawa satu mutasi resistensi yang relevan secara klinis, yaitu envZ A396T, gyrA D87G, marR V84E, phoQ G384C, rpoC A784V, soxR L139\*, dan trkH T350K. Mutasi dimasukkan dengan teknik penggantian alel yang presisi, sehingga perbedaan ekspresi dapat dikaitkan langsung dengan mutasi tersebut. Kelompok pembanding adalah galur leluhur (sampel `CC1_0`–`CC3_0`, dipanen pada menit ke-0). Tiga sampel leluhur yang dipapar siprofloksasin selama 120 menit (`CC*_120`) **dikeluarkan** karena merupakan respons stres, bukan perbandingan resisten vs rentan. Hitungan read dihasilkan oleh penulis asli dengan CLC Genomics Workbench terhadap genom referensi K-12 MG1655 (U00096.3).
+
+**GSE220559** (Bie dkk., 2023) berisi galur K-12 MG1655 yang ditumbuhkan dengan antibiotik pada konsentrasi penghambat 50% (IC50). Mengikuti pekerjaan Anggota 1, sampel kloramfenikol dan eritromisin beserta kontrol etanolnya dikeluarkan agar tidak ada efek pelarut, sehingga tersisa tujuh antibiotik (seftazidim, siprofloksasin, imipenem, kanamisin, mitomisin C, polimiksin E, dan tetrasiklin) terhadap kontrol air.
+
+## Prapemrosesan dan pemodelan DESeq2
+
+1. **Penyaringan gen.** Gen dipertahankan bila memiliki $\geq 10$ read pada sedikitnya 3 sampel (ukuran kelompok terkecil). Pada GSE223493, `r A$n_genes["raw"]` gen tersaring menjadi `r A$n_genes["filtered"]` gen.
+2. **Model Binomial Negatif.** Untuk gen $i$ dan sampel $j$, DESeq2 memodelkan $K_{ij} \sim \mathrm{NB}(\mu_{ij}, \alpha_i)$ dengan $\mu_{ij} = s_j q_{ij}$ dan $\log_2 q_{ij} = \sum_r x_{jr}\beta_{ir}$ (Love dkk., 2014). Faktor ukuran $s_j$ (metode *median of ratios*) mengoreksi kedalaman sekuensing yang berbeda antarsampel (1,6–27,6 juta read). Parameter dispersi $\alpha_i$ menangkap **overdispersi**, yaitu variansi antarreplikat biologis yang lebih besar daripada rerata. Distribusi Poisson mengasumsikan variansi = rerata sehingga akan menghasilkan terlalu banyak positif palsu, sedangkan uji-t tidak cocok untuk data cacah diskret dengan ukuran sampel kecil. DESeq2 meminjam informasi antargen (*empirical Bayes shrinkage*) untuk menstabilkan estimasi dispersi pada $n = 3$ replikat.
+3. **Desain dan kontras.** (a) Kontras utama `~ group` (Resisten $n=21$ vs Rentan $n=3$). (b) Kontras per galur `~ strain` (setiap mutan vs leluhur). (c) GSE220559: `~ condition` dengan referensi `water_control`.
+4. **Uji Wald dan FDR.** Hipotesis $H_0: \beta_i = 0$ diuji dengan statistik Wald $z = \hat\beta_i / \mathrm{SE}(\hat\beta_i)$. Karena ribuan gen diuji sekaligus, *p-value* dikoreksi dengan prosedur Benjamini–Hochberg (1995) menjadi *padj*, yang mengendalikan proporsi penemuan palsu (FDR) di antara gen yang dinyatakan signifikan. Ambang DEG: **padj < 0,05 dan |log2FC| > 1** (perubahan minimal dua kali lipat).
+5. **VST.** Untuk PCA dan heatmap, data ditransformasi dengan *variance-stabilizing transformation* (`vst`, `blind = FALSE`) agar variansi tidak bergantung pada rerata. Tanpa VST, gen berekspresi tinggi akan mendominasi jarak antarsampel.
+
+```{r code-deseq, echo=TRUE, eval=FALSE}
+# Cuplikan inti 01_preprocessing.R
+# Rentan = level referensi
+dds <- DESeqDataSetFromMatrix(counts_f, coldata, design = ~ group)
+dds <- DESeq(dds, test = "Wald")
+res <- results(dds, contrast = c("group", "Resisten", "Rentan"),
+               alpha = 0.05, pAdjustMethod = "BH")
+vsd <- vst(dds, blind = FALSE)
+pca <- prcomp(t(assay(vsd)[top500_var, ]))
+```
+
+## Penyandian k-mer dan Random Forest
+
+1. **Kurasi kelas.** Kelas positif berisi `r M$class_n["AMR"]` gen AMR CARD setelah kendali mutu (panjang $\geq 150$ nt, hanya A/C/G/T, duplikat persis dibuang). Kelas negatif diambil dari CDS *E. coli* K-12. Sebanyak `r M$n_k12_flagged` CDS K-12 yang mirip gen CARD/VFDB menurut ABRicate (identitas $\geq 80\%$, cakupan $\geq 60\%$), misalnya *acrB*, *marA*, dan *emrD*, **dikeluarkan** agar kelas negatif benar-benar non-AMR. Dari sisanya diambil acak `r M$class_n["Non_AMR"]` gen sehingga rasio kelas 1:1, untuk menghindari akurasi semu akibat ketidakseimbangan kelas.
+2. **Fitur.** Setiap sekuens diubah menjadi vektor frekuensi relatif $4^k$ k-mer (`Biostrings::oligonucleotideFrequency(..., as.prob = TRUE)`). Frekuensi relatif dipakai agar model tidak sekadar "menebak panjang gen".
+3. **Pemisahan data tanpa kebocoran.** CARD memuat banyak varian yang hampir identik (misalnya TEM-1 dan TEM-116). Jika varian tersebut tersebar di data latih dan data uji, performa akan tampak terlalu tinggi. Karena itu pemisahan 80:20 dilakukan **per famili gen**: semua varian satu famili masuk ke sisi yang sama. Hasilnya `r M$n_train` sekuens latih dan `r M$n_test` sekuens uji.
+4. **Model.** `ranger` dengan 500 pohon, `probability = TRUE`, dan *impurity (Gini) importance*. Ambang klasifikasi dipilih dari prediksi *out-of-bag* data latih menggunakan indeks Youden, lalu diterapkan ke data uji; data uji tidak dipakai untuk memilih ambang.
+5. **Perbandingan dan validasi.** Model baseline (hanya GC dan panjang) dibandingkan dengan k = 3, 4, dan 5. Model utama k = 4 juga divalidasi silang 5-fold berbasis famili gen.
+
+```{r code-rf, echo=TRUE, eval=FALSE}
+# Cuplikan inti 02_kmer_randomforest.R
+# 4^4 = 256 fitur frekuensi relatif
+kmer <- oligonucleotideFrequency(all_dna, width = 4, as.prob = TRUE)
+tr   <- data.frame(kmer[!is_test, ], label = y[!is_test])
+rf   <- ranger(label ~ ., data = tr, num.trees = 500,
+               probability = TRUE, importance = "impurity")
+prob <- predict(rf, data.frame(kmer[is_test, ]))$predictions[, "AMR"]
+roc_obj <- pROC::roc(y[is_test], prob, levels = c("Non_AMR", "AMR"))
+```
+
+# Analisis Visual dan Interpretasi Biologis
+
+## Kendali mutu dan Plot PCA
+
+```{r fig-pca, out.width="88%", fig.cap="Plot PCA GSE223493 (VST, 500 gen paling bervariasi). Segitiga: leluhur rentan; lingkaran: galur resisten."}
+knitr::include_graphics("figures/pca_plot.png")
+```
+
+PC1 dan PC2 menjelaskan `r f2(A$var_exp[1],1)`% dan `r f2(A$var_exp[2],1)`% variansi. Ketiga replikat leluhur mengelompok sangat rapat di kiri bawah dan terpisah jauh dari seluruh galur resisten di sepanjang PC1. Artinya, sumber variasi ekspresi terbesar di dataset ini adalah status resisten vs rentan, bukan derau antarreplikat. Galur gyrA, rpoC, dan phoQ berkumpul di kanan, envZ dan marR di tengah, sedangkan trkH berada paling dekat dengan leluhur di sepanjang PC1 tetapi terpisah tegas pada PC2. Replikat soxR paling menyebar (satu replikat berada dekat envZ). Penyebaran ini kemungkinan mencerminkan variasi fase pertumbuhan saat panen, sehingga hasil per galur soxR perlu dibaca lebih hati-hati. Tidak ada sampel leluhur yang menjadi pencilan.
+
+## Volcano Plot
+
+```{r fig-volcano, out.width="85%", fig.cap="Volcano Plot kontras semua galur resisten vs leluhur rentan. Garis putus-putus: |log2FC| = 1 dan padj = 0,05."}
+knitr::include_graphics("figures/volcano_plot.png")
+```
+
+```{r tab-deg}
+knitr::kable(setNames(ds, c("Kontras", "Naik", "Turun", "Total DEG")),
+             caption = "Jumlah DEG (padj < 0,05 dan |log2FC| > 1) per kontras, GSE223493.")
+```
+
+Kontras gabungan menghasilkan **`r ds$total[1]` DEG** (`r ds$naik[1]` naik dan `r ds$turun[1]` turun). Per galur, jumlah DEG berkisar antara `r min(ds$total[-1])` (marR) dan `r max(ds$total[-1])` (trkH), sehingga setiap mutasi tunggal mengubah ekspresi 12–27% gen di genom. Selain itu, `r nrow(A$shared)` gen berubah **searah pada sedikitnya 5 dari 7 galur**. Ini sejalan dengan temuan Grézal dkk. (2023) bahwa mutasi resistensi yang berbeda-beda bermuara pada perubahan transkriptom yang "stereotipik".
+
+Gen dengan signifikansi tertinggi membentuk pola biologis yang sangat koheren:
+
+- **Pengambilan besi ditekan kuat.** Gen biosintesis siderofor enterobaktin *entA–F* (mis. *entC* log2FC = `r f2(g("entC")$log2FoldChange)`, *entF* `r f2(g("entF")$log2FoldChange)`), reseptor membran luar *fepA* (`r f2(g("fepA")$log2FoldChange)`), *cirA* (`r f2(g("cirA")$log2FoldChange)`), *fiu*, transporter ferrichrome *fhuA–F*, serta ribonukleotida reduktase alternatif *nrdHIEF* (*nrdH* `r f2(g("nrdH")$log2FoldChange)`) turun 16–200 kali lipat. Semua gen ini termasuk regulon **Fur** yang direpresi ketika besi intrasel cukup (Andrews dkk., 2003).
+- **Penyimpanan besi naik.** Ferritin *ftnA* (`r f2(g("ftnA")$log2FoldChange)`), bakterioferitin *bfr* (`r f2(g("bfr")$log2FoldChange)`), dan superoksida dismutase berbasis besi *sodB* (`r f2(g("sodB")$log2FoldChange)`) naik. Gen-gen ini direpresi oleh sRNA RyhB saat sel kekurangan besi, sehingga kenaikannya konsisten dengan sel yang "kenyang besi".
+- **Respirasi anaerob/mikroaerob naik**, misalnya hidrogenase-1 *hyaABCD* (*hyaB* `r f2(g("hyaB")$log2FoldChange)`), sitokrom bd-II *appC* (`r f2(g("appC")$log2FoldChange)`), dan *dmsA*.
+
+Penurunan pengambilan Fe$^{2+}$/Fe$^{3+}$ masuk akal secara adaptif. Besi bebas memicu reaksi Fenton yang menghasilkan radikal hidroksil, dan stres oksidatif ini diduga ikut berperan dalam pembunuhan bakteri oleh banyak antibiotik (Kohanski dkk., 2007). Galur resisten tampak menekan "bahan bakar" stres oksidatif tersebut. Pola ini juga cocok dengan perubahan homeostasis besi dan respons stres oksidatif yang dilaporkan penulis asli.
+
+**Mekanisme spesifik mutasi (kontras per galur).** Pompa efluks *acrB* dan *tolC* tidak berubah signifikan pada kontras gabungan, tetapi mekanisme klasik muncul jelas pada galurnya masing-masing:
+
+```{r tab-mech}
+pick <- function(k, genes) { d <- A$results[[k]]; d <- d[match(genes, d$gene), ]
+  data.frame(Galur = sub(" vs Leluhur", "", k), Gen = genes, log2FC = f2(d$log2FoldChange), padj = fp(d$padj)) }
+knitr::kable(rbind(pick("marR V84E vs Leluhur", c("marR", "marA")),
+                   pick("soxR L139* vs Leluhur", c("soxS", "acrA", "acrB")),
+                   pick("gyrA D87G vs Leluhur", c("ompF", "ompC"))),
+             caption = "Gen penanda mekanisme resistensi klasik pada kontras per galur.")
+```
+
+Mutasi marR V84E menghilangkan represi operon *marRAB*, sehingga *marA*, aktivator utama efluks multiobat, naik sekitar 27 kali. Mutasi pemotongan soxR L139\* mengaktifkan *soxS* (naik sekitar 40 kali) dan sedikit menaikkan *acrAB*. Mutan gyrA D87G, yang mengubah target fluorokuinolon, juga menurunkan porin *ompF* sekitar 8 kali sehingga jalur masuk obat ke dalam sel menyempit.
+
+## Clustered Heatmap
+
+```{r fig-heatmap, out.width="78%", fig.cap="Clustered Heatmap 50 DEG teratas (z-score VST per gen; jarak Euclidean, pautan complete)."}
+knitr::include_graphics("figures/clustered_heatmap.png")
+```
+
+Klasterisasi kolom memisahkan ketiga replikat leluhur dari 21 sampel resisten pada percabangan pertama dendrogram, sehingga konsistensi replikat terkonfirmasi. Klasterisasi baris membentuk dua blok. **Blok kecil** berisi *menI*, *sodB*, dan *ftnA* yang rendah pada leluhur dan naik pada semua galur resisten. **Blok besar** (sekitar 47 gen) berisi operon *ent–fep–fes*, *fhu*, *fec*, *feo*, *nrdHIEF*, *tonB*, dan *exbD*: seluruh perangkat pengambilan besi yang tinggi pada leluhur dan tertekan merata di ketujuh galur. Di dalam kelompok resisten, sampel tidak selalu mengelompok per galur. Hal ini menunjukkan bahwa penekanan regulon Fur adalah respons bersama, bukan ciri satu mutasi saja.
+
+## Analisis pendukung: respons terinduksi (GSE220559)
+
+```{r fig-pca-b, out.width="80%", fig.cap="PCA GSE220559: E. coli K-12 MG1655 setelah paparan 7 antibiotik (IC50) dan kontrol air."}
+knitr::include_graphics("figures/pca_plot_GSE220559.png")
+```
+
+```{r tab-deg-b}
+knitr::kable(setNames(Bx$deg_summary, c("Kontras", "Naik", "Turun", "Total DEG")),
+             caption = "Jumlah DEG per antibiotik vs kontrol air (GSE220559, ambang sama).")
+```
+
+Hasil Anggota 1 berhasil direproduksi: PC1 dan PC2 menjelaskan `r f2(Bx$var_exp[1],1)`% dan `r f2(Bx$var_exp[2],1)`% variansi, dan paparan siprofloksasin menghasilkan `r Bx$deg_summary$total[2]` DEG dari 4.214 gen teruji. Kanamisin (`r Bx$deg_summary$total[4]` DEG) menggeser sampel paling jauh pada PC1, sedangkan tetrasiklin menonjol pada PC2. Pada siprofloksasin, dua sistem pertahanan teraktivasi kuat. Pertama, **operon *marRAB*** (*marR* log2FC = `r f2(g("marR", Bx$results[[2]])$log2FoldChange)`, *marA* `r f2(g("marA", Bx$results[[2]])$log2FoldChange)`). Kedua, **respons SOS** perbaikan DNA (*recN* `r f2(g("recN", Bx$results[[2]])$log2FoldChange)`, *dinI*, *sulA*, *recA*), karena penghambatan DNA girase menimbulkan patahan untai DNA. Sementara itu, gen metabolisme seperti *aroG* dan *dhaKL* ditekan.
+
+```{r fig-cmp, out.width="62%", fig.cap="Perbandingan log2FC respons terinduksi (siprofloksasin, GSE220559) dan konstitutif (mutan gyrA D87G, GSE223493)."}
+knitr::include_graphics("figures/konstitutif_vs_terinduksi.png")
+```
+
+**Konstitutif vs terinduksi.** Korelasi Spearman log2FC antara ketujuh mutan dan ketujuh paparan antibiotik hanya berkisar `r f2(min(Bx$cor_constitutive_induced))` hingga `r f2(max(Bx$cor_constitutive_induced))`. Bahkan pasangan yang paling "sejalan", yaitu mutan target fluorokuinolon (gyrA) dan paparan fluorokuinolon (siprofloksasin), memiliki $\rho$ = `r f2(Bx$rho_gyrA_cipro)`. Respons SOS dan *marRAB* yang menonjol saat paparan tidak tampak pada mutan gyrA. Dengan kata lain, resistensi bawaan **bukan sekadar respons stres antibiotik yang "terkunci"**, sejalan dengan kesimpulan Grézal dkk. (2023). Perbandingan ini perlu dibaca dengan hati-hati karena kedua dataset berasal dari galur (BW25113 vs MG1655), medium, dan laboratorium yang berbeda, sehingga efek *batch* tidak dapat dipisahkan sepenuhnya.
+
+## Evaluasi model k-mer Random Forest
+
+```{r tab-perf}
+knitr::kable(M$perf[, c("Model", "Fitur", "AUC", "AUC_CI95", "Akurasi", "Sensitivitas", "Spesifisitas", "Presisi", "F1")],
+             caption = "Performa pada data uji (pemisahan per famili gen; ambang Youden dari OOB data latih).")
+```
+
+```{r fig-roc-cm, out.width="49%", fig.show="hold", fig.cap="Kiri: kurva ROC keempat model. Kanan: confusion matrix model k = 4 pada data uji."}
+knitr::include_graphics(c("figures/roc_kmer_rf.png", "figures/confusion_matrix.png"))
+```
+
+Model **k = 4** dipilih sebagai model utama dengan AUC = `r f2(mm$auc,3)` (IK95% `r f2(mm$auc_ci[1],3)`–`r f2(mm$auc_ci[3],3)`), akurasi `r f2(100*mm$akurasi,1)`%, sensitivitas `r f2(100*mm$sensitivitas,1)`%, spesifisitas `r f2(100*mm$spesifisitas,1)`%, dan F1 = `r f2(mm$F1,3)`. Model ini jauh melampaui baseline GC + panjang (AUC `r f2(M$perf$AUC[1],3)`), sehingga yang dipelajari model memang pola motif, bukan sekadar kandungan GC. Nilai k = 5 memberi AUC sedikit lebih tinggi, tetapi dengan 1.024 fitur matriksnya lebih jarang (*sparse*) dan sensitivitas pada ambang Youden turun tajam. Indikasinya, probabilitas k = 5 kurang terkalibrasi untuk famili gen yang belum pernah dilihat. Validasi silang 5-fold per famili gen menghasilkan AUC rerata `r f2(mean(M$cv$AUC),3)` (rentang `r f2(min(M$cv$AUC),3)`–`r f2(max(M$cv$AUC),3)`) dan F1 rerata `r f2(mean(M$cv$F1),3)`, sehingga performa stabil di berbagai pembagian data.
+
+```{r fig-imp, out.width="62%", fig.cap="Top 15 4-mer paling diskriminatif (impurity/Gini importance)."}
+knitr::include_graphics("figures/feature_importance_kmer.png")
+```
+
+k-mer terpenting adalah **CTAG**, dan frekuensinya lebih tinggi pada gen AMR. Tetranukleotida CTAG dikenal sangat jarang (*underrepresented*) di genom *E. coli* dan banyak enterobakteri (Karlin dkk., 1997). Gen yang kaya CTAG dengan demikian merupakan "penanda gen asing" yang belum menyesuaikan diri dengan komposisi genom inang. k-mer kaya GC seperti GGCC, CGGC, dan GCCG juga lebih sering muncul pada gen AMR, yang banyak berasal dari bakteri ber-GC tinggi seperti *Actinomycetes* dan *Pseudomonas*. Sebaliknya, GCGT, CTGG, dan TCTG lebih khas untuk gen inti *E. coli*.
+
+**Keterbatasan penting.** Ketika model diuji pada `r M$vf_summary$n` gen virulensi VFDB yang tidak pernah dilihat, `r f2(100*M$vf_summary$proporsi_diprediksi_AMR,1)`% di antaranya ikut diprediksi sebagai AMR. Model ternyata terutama mengenali **"gen asing hasil transfer horizontal"**, bukan fungsi resistensi itu sendiri. Untuk itu, aplikasi menempatkan model ini sebagai **skrining awal** yang hasilnya perlu dikonfirmasi dengan *alignment* (BLAST, RGI, AMRFinderPlus) dan uji kepekaan antibiotik. Pengembangan berikutnya dapat menambahkan kelas negatif dari gen aksesori non-AMR (gen virulensi, fage, transposon) agar model belajar membedakan fungsi, bukan sekadar asal-usul gen.
+
+**Jembatan dengan DESeq2.** Dari `r nrow(M$amr_deg)` gen kromosom K-12 yang tercatat di CARD (sebagian besar pompa efluks *mdt*, *emr*, dan *acr*), hanya `r sum(M$amr_deg$signifikan)` yang berubah signifikan pada kontras gabungan (*baeS* naik, *emrD* turun). Resistensi pada galur-galur ini lebih banyak dijelaskan oleh mekanisme spesifik mutasi dan penataan ulang fisiologi besi daripada oleh kenaikan umum pompa efluks.
+
+# Arsitektur R Shiny dan Proposisi Nilai Edu-Technoecopreneurship
+
+## Arsitektur
+
+```
+data/raw (GEO, RefSeq, CARD/VFDB)
+ |
+ +- 01_preprocessing.R      DESeq2 2 dataset, VST, PCA
+ |    -> data/processed/deseq2_results.rds, deseq2_gse220559.rds
+ +- 02_kmer_randomforest.R  k-mer, ranger, pROC
+ |    -> data/processed/kmer_rf_results.rds
+ +- 03_build_bundle.R       gabung & kompres (xz)
+      -> data/amr_project_bundle.rds (3,4 MB)
+           |  readRDS() sekali
+           v
+      app.R (bslib::page_navbar, 4 tab) -> shinyapps.io
+```
+
+Seluruh komputasi berat (normalisasi DESeq2, pelatihan Random Forest) dijalankan di luar aplikasi. `app.R` hanya memuat satu berkas `.rds` berukuran sekitar 3,4 MB, sehingga aplikasi aman di bawah batas memori 1 GB shinyapps.io dan tidak memerlukan paket Bioconductor di server. Untuk prediksi FASTA, frekuensi 4-mer dihitung ulang dengan R dasar, dan hasilnya sudah diverifikasi identik dengan `Biostrings::oligonucleotideFrequency`.
+
+```{r code-shiny, echo=TRUE, eval=FALSE}
+B <- readRDS("data/amr_project_bundle.rds")   # dimuat sekali per sesi
+# status DEG dihitung ulang secara real-time
+res <- reactive({
+  d <- B$datasets[[input$ds]]$results[[input$kontras]]
+  sig <- !is.na(d$padj) & d$padj < input$padj
+  up   <- sig & d$log2FoldChange >=  input$lfc
+  down <- sig & d$log2FoldChange <= -input$lfc
+  d$status <- ifelse(up, "Naik", ifelse(down, "Turun", "Tidak signifikan"))
+  d
+})
+```
+
+Aplikasi **AMR-Watch Edu** terdiri atas empat tab:
+
+1. **Beranda & Sains Terbuka:** ringkasan masalah AMR, keterkaitan SDG 3/12, proposisi nilai, serta kotak atribusi berisi nomor aksesi, sitasi, dan lisensi.
+2. **Eksplorasi Transkriptomik:** pemilih dataset (GSE223493/GSE220559) dan kontras, *slider* |log2FC| dan padj yang memperbarui kotak jumlah DEG, Volcano Plot, Clustered Heatmap (10–50 gen), dan tabel pencarian `DT`, ditambah unduhan CSV DEG terfilter. Plot PCA ditampilkan berdampingan.
+3. **Deteksi Gen AMR:** metrik AUC/akurasi/sensitivitas/F1, kurva ROC, *confusion matrix*, Top 15 k-mer, perbandingan model, dan kotak FASTA untuk memprediksi sekuens baru (tersedia contoh blaTEM-1 dan rpoB).
+4. **Interpretasi & Panduan:** ringkasan temuan biologis, heatmap korelasi konstitutif vs terinduksi, dan panduan penggunaan.
+
+```{r fig-app, out.width="49%", fig.show="hold", fig.cap="Tangkapan layar AMR-Watch Edu: tab Eksplorasi Transkriptomik (kiri) dan Deteksi Gen AMR (kanan)."}
+knitr::include_graphics(c("figures/app_transkriptomik.png", "figures/app_deteksi_amr.png"))
+```
+
+**Tautan:**
+
+- Aplikasi: https://kelompok8bioinformatika.shinyapps.io/amr-watch-edu/
+- Repositori: https://github.com/frzabid/amr-bioinfo-kelompok08
+
+## Proposisi nilai Edu-Technoecopreneurship
+
+- **Edu.** AMR-Watch Edu berfungsi sebagai modul praktikum interaktif. Mahasiswa dapat langsung melihat bagaimana mengubah ambang FDR dan *fold change* mengubah jumlah DEG, membandingkan respons konstitutif vs terinduksi, dan memahami metrik klasifikasi (ROC, *confusion matrix*) tanpa menulis kode.
+- **Techno.** Skrining sekuens tanpa *alignment* berjalan dalam hitungan detik di peramban, cocok sebagai penyaring awal sebelum analisis yang lebih mahal.
+- **Ecopreneurship.** Purwarupa ini dapat dikembangkan menjadi layanan skrining dan edukasi AMR berbiaya rendah untuk laboratorium kampus, klinik hewan, dan peternakan, misalnya dengan model langganan modul praktikum ditambah konsultasi interpretasi. Manfaat lingkungannya adalah membantu mengurangi pemakaian antibiotik coba-coba yang mencemari lingkungan dan mempercepat munculnya resistensi (SDG 12).
+- **Etika Sains Terbuka.** Seluruh data publik dicantumkan nomor aksesinya, publikasi asli disitasi, kode berlisensi MIT, dan langkah reproduksi tersedia di `README.md`.
+
+# Simpulan
+
+1. Ketujuh mutasi resistensi mengubah ekspresi `r min(ds$total[-1])`–`r max(ds$total[-1])` gen, dengan `r ds$total[1]` DEG pada kontras gabungan resisten vs rentan. Pola bersama yang paling kuat adalah **penekanan regulon Fur** (pengambilan besi: *ent*, *fep*, *fhu*, *cirA*, *fiu*, *nrdHIEF*) dan **kenaikan penyimpanan besi** (*ftnA*, *bfr*, *sodB*). Pola ini menunjukkan penataan ulang homeostasis besi yang dapat menurunkan stres oksidatif. Di samping itu, mekanisme klasik muncul secara spesifik per mutasi: *marRA* naik pada mutan marR, *soxS* dan *acrAB* naik pada mutan soxR, dan porin *ompF/ompC* turun pada mutan gyrA.
+2. Perubahan ekspresi konstitutif pada galur resisten hampir tidak berkorelasi dengan respons terinduksi saat paparan antibiotik (|$\rho$| $\leq$ `r f2(max(abs(Bx$cor_constitutive_induced)))`). Respons SOS dan *marRAB* yang kuat saat paparan siprofloksasin tidak tampak pada mutan gyrA.
+3. Frekuensi 4-mer dengan Random Forest mendeteksi gen AMR dengan AUC `r f2(mm$auc,3)` dan F1 `r f2(mm$F1,3)` pada famili gen yang belum pernah dilihat. Namun model juga memberi skor tinggi pada gen virulensi, sehingga sebaiknya dipakai sebagai skrining awal penanda gen asing, bukan pengganti *alignment*.
+4. **Rekomendasi:** (i) menambah kelas negatif berupa gen aksesori non-AMR; (ii) mencoba *embedding* sekuens atau fitur kodon; (iii) melakukan analisis pengayaan GO/KEGG terhadap DEG bersama; dan (iv) memvalidasi temuan homeostasis besi secara eksperimental, misalnya dengan pengukuran besi intrasel atau uji kepekaan pada kondisi kelasi besi.
+
+# Daftar Pustaka
+
+1. Andrews, S. C., Robinson, A. K., & Rodríguez-Quiñones, F. (2003). Bacterial iron homeostasis. *FEMS Microbiology Reviews*, 27(2–3), 215–237.
+2. Benjamini, Y., & Hochberg, Y. (1995). Controlling the false discovery rate: A practical and powerful approach to multiple testing. *Journal of the Royal Statistical Society: Series B*, 57(1), 289–300.
+3. Bie, L., Zhang, M., Wang, J., Fang, M., Li, L., Xu, H., & Wang, M. (2023). Comparative analysis of transcriptomic response of *Escherichia coli* K-12 MG1655 to nine representative classes of antibiotics. *Microbiology Spectrum*, 11(2), e00317-23. Data: NCBI GEO GSE220559.
+4. Blattner, F. R., dkk. (1997). The complete genome sequence of *Escherichia coli* K-12. *Science*, 277(5331), 1453–1462.
+5. Breiman, L. (2001). Random forests. *Machine Learning*, 45(1), 5–32.
+6. Chen, L., Zheng, D., Liu, B., Yang, J., & Jin, Q. (2016). VFDB 2016: Hierarchical and refined dataset for big data analysis—10 years on. *Nucleic Acids Research*, 44(D1), D694–D697.
+7. Grézal, G., Spohn, R., Méhi, O., Dunai, A., Lázár, V., Bálint, B., Nagy, I., Pál, C., & Papp, B. (2023). Plasticity and stereotypic rewiring of the transcriptome upon bacterial evolution of antibiotic resistance. *Molecular Biology and Evolution*, 40(2), msad020. Data: NCBI GEO GSE223493.
+8. Jia, B., dkk. (2017). CARD 2017: Expansion and model-centric curation of the Comprehensive Antibiotic Resistance Database. *Nucleic Acids Research*, 45(D1), D566–D573.
+9. Karlin, S., Mrázek, J., & Campbell, A. M. (1997). Compositional biases of bacterial genomes and evolutionary implications. *Journal of Bacteriology*, 179(12), 3899–3913.
+10. Kohanski, M. A., Dwyer, D. J., Hayete, B., Lawrence, C. A., & Collins, J. J. (2007). A common mechanism of cellular death induced by bactericidal antibiotics. *Cell*, 130(5), 797–810.
+11. Love, M. I., Huber, W., & Anders, S. (2014). Moderated estimation of fold change and dispersion for RNA-seq data with DESeq2. *Genome Biology*, 15(12), 550.
+12. Murray, C. J. L., dkk. (2022). Global burden of bacterial antimicrobial resistance in 2019: A systematic analysis. *The Lancet*, 399(10325), 629–655.
+13. Robin, X., dkk. (2011). pROC: An open-source package for R and S+ to analyze and compare ROC curves. *BMC Bioinformatics*, 12, 77.
+14. Seemann, T. (2018). *ABRicate: Mass screening of contigs for antimicrobial and virulence genes* [Perangkat lunak]. https://github.com/tseemann/abricate
+15. Wright, M. N., & Ziegler, A. (2017). ranger: A fast implementation of random forests for high dimensional data in C++ and R. *Journal of Statistical Software*, 77(1), 1–17.
+16. Pagès, H., Aboyoun, P., Gentleman, R., & DebRoy, S. *Biostrings: Efficient manipulation of biological strings* (R package). Bioconductor.
+17. Kolde, R. *pheatmap: Pretty Heatmaps* (R package). CRAN.
+18. Chang, W., dkk. *shiny: Web Application Framework for R* (R package). CRAN.
