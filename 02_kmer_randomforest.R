@@ -38,6 +38,14 @@ card <- readDNAStringSet("data/raw/card_sequences.fasta")
 vfdb <- readDNAStringSet("data/raw/vfdb_sequences.fasta")
 k12  <- readDNAStringSet("data/raw/GCF_000005845.2_ASM584v2_cds_from_genomic.fna.gz")
 
+# Beberapa header CARD/VFDB mengandung byte non-UTF-8 (mis. huruf beta pada OXA-424).
+# Di R Windows / locale UTF-8 hal ini membuat strsplit() & sub() gagal, jadi byte
+# yang tidak valid diganti "?" (hanya memengaruhi nama, bukan sekuens DNA).
+clean_names <- function(x) iconv(x, from = "UTF-8", to = "UTF-8", sub = "?")
+names(card) <- clean_names(names(card))
+names(vfdb) <- clean_names(names(vfdb))
+names(k12)  <- clean_names(names(k12))
+
 # Nama famili gen: dipakai agar varian yang nyaris identik (mis. TEM-1, TEM-116)
 # tidak sekaligus muncul di data latih dan data uji (mencegah kebocoran data)
 family_of <- function(x) {
